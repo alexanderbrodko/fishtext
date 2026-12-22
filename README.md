@@ -34,7 +34,7 @@ FishText is designed for searching large collections of unstructured text where 
 Search local call transcripts for conversations about shopping and buying things:
 
 ```bash
-(venv) user@computer:call_rec$ fishtext "what to buy, cigarettes, shopping, things to get at the store" --top 10
+> fishtext "what to buy, cigarettes, shopping, things to get at the store" --top 10
 
 FILE Call@Angela_20250728.mp3.txt:
 6: So, I went to the store, bought those... things there, and, uh...
