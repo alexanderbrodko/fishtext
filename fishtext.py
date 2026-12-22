@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-egrep.py - semantic search over text files.
+fishtext.py - semantic search over text files.
 
-Model: model2vec static embeddings (default: minishlab/potion-multilingual-128M).
+Model: model2vec static embeddings (default: minishlab/blink-multilingual-64M).
 
 Chunking: three levels, all candidates in one pool:
   - line      : every non-blank line
