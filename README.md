@@ -1,5 +1,7 @@
 # FishText
 
+`pip install fishtext`
+
 **FishText** is a local semantic search engine for text files and documents. Find relevant text by meaning, not just exact keyword matches.
 
 Search conversations, call transcripts, notes, logs, documents, and other text collections using natural language queries.
