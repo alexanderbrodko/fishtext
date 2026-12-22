@@ -5,7 +5,7 @@ with open("README.md", encoding="utf-8") as f:
 
 setup(
     name="fishtext",
-    version="0.1.0",
+    version="0.1.1",
     description="Semantic search over text files (model2vec static embeddings)",
     long_description=long_description,
     long_description_content_type="text/markdown",
