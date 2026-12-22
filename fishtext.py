@@ -474,7 +474,7 @@ def main():
     ap.add_argument("--help", action="help", help="Show this help and exit")
     ap.add_argument("query", help="Search query")
     ap.add_argument("--input", default=".", help="Root directory (default: .)")
-    ap.add_argument("-t", "--top", type=int, default=None,
+    ap.add_argument("-t", "--top", type=int, default=3,
                     help="Top-N by similarity (threshold ignored)")
     ap.add_argument("-s", "--threshold", type=float,
                     default=Fishtext.DEFAULT_THRESHOLD,
