@@ -10,21 +10,33 @@ Chunking: three levels, all candidates in one pool:
   - paragraph : groups separated by blank lines
   - block     : groups separated by indentation drops
 
+Adaptive mode (default): the number of results and their size are chosen
+automatically -- no --top / --threshold needed, just pass a query.
+  - Every chunk level (line / paragraph / block) is scored; when a hit is
+    only a fragment (e.g. a function name / single line), the tool tries to
+    "grab" the enclosing paragraph or indentation block instead, falling
+    back to the smaller chunk only if expanding would drop similarity too
+    much (adaptive expansion with a similarity-drop tolerance).
+  - The cut-off is relative to the best hit (elbow detection over the
+    sorted similarities), so relevant chunks are selected on their own.
+  - --top N still works as an optional cap; --mode all keeps the old
+    absolute-threshold behaviour.
+
 Search merges overlapping/nearby chunks within each file back into a single
 range (filling intermediate lines from disk) and returns results grouped by
 file: files ordered by best similarity, chunks within file by line.
 
 CLI:
-    fishtext.py "query" --input .
-    fishtext.py "query" -t 10
-    fishtext.py "query" -t 10 -r
-    fishtext.py "query" -t 10 --merge-gap 5
-    fishtext.py "query" -s 0.5 -h -v
+    fishtext.py "query"                    # adaptive, everything automatic
+    fishtext.py "query" -r
+    fishtext.py "query" -t 10              # optional cap
+    fishtext.py "query" --expand-drop 0.08 # stricter expansion fallback
+    fishtext.py "query" --mode all -s 0.5  # legacy absolute threshold
 
 Library:
     from fishtext import Fishtext, Chunk
     e = Fishtext()
-    for c in e.search("query", root=".", top=10):
+    for c in e.search("query", root="."):   # adaptive
         print(c.path, c.start_line, c.end_line, c.similarity)
 """
 
@@ -57,6 +69,18 @@ class Fishtext:
     DEFAULT_LLM_MODEL = "default"
     DEFAULT_MERGE_GAP = 3
 
+    # Adaptive mode tuning (all relative to the best hit, so no absolute
+    # threshold has to be guessed per model / corpus).
+    EXPAND_DROP = 0.05        # max similarity drop when expanding a chunk
+    EXPAND_ABS_FLOOR = 0.30   # never expand below this absolute similarity
+    EXPAND_MAX_LINES = 80     # never expand into chunks longer than this
+    ELBOW_RATIO = 0.75        # keep hits >= ratio * best similarity
+    ELBOW_GAP = 0.08          # ... or stop at a gap this large in the tail
+    ELBOW_MIN_KEEP = 3        # always keep at least this many top hits
+    ELBOW_MAX_KEEP = 50       # ... but never more than this
+    RELEVANCE_FLOOR = 0.25    # adaptive mode drops everything below this
+                              # absolute similarity (no relevant material)
+
     MIN_CHUNK_CHARS = 20
     MAX_FILE_SIZE_MIB = 1.0
 
@@ -87,7 +111,8 @@ class Fishtext:
                  max_file_size_mib: float = MAX_FILE_SIZE_MIB,
                  include_hidden: bool = False,
                  verbose: bool = False,
-                 merge_gap: int = DEFAULT_MERGE_GAP):
+                 merge_gap: int = DEFAULT_MERGE_GAP,
+                 expand_drop: float = EXPAND_DROP):
         self.model = model
         self.llm_url = llm_url
         self.llm_model = llm_model
@@ -96,6 +121,7 @@ class Fishtext:
         self.include_hidden = include_hidden
         self.verbose = verbose
         self.merge_gap = merge_gap
+        self.expand_drop = expand_drop
         self._embedder = None
 
     # ---------- logging ----------
@@ -312,6 +338,128 @@ class Fishtext:
 
         return result
 
+    # ---------- adaptive expansion ----------
+
+    def _expand_hits(self, scored: list[Chunk], root_path: Path) -> list[Chunk]:
+        """
+        Try to replace every hit with a bigger chunk that contains it
+        (line -> paragraph -> block), but only if the similarity of the
+        bigger chunk does not drop too much.  This way a hit like a bare
+        function-name line turns into the whole indented block / paragraph,
+        while a truly isolated line keeps its tight context.
+
+        Container chunks are looked up on disk (not just in the scored
+        pool), so an expansion candidate is always available for checking
+        its similarity against the drop tolerance.
+        """
+        by_path: dict[str, list[Chunk]] = defaultdict(list)
+        for c in scored:
+            by_path[c.path].append(c)
+
+        out: list[Chunk] = []
+        for path, group in by_path.items():
+            lines_map: dict[tuple[int, str], Chunk] = {}
+            for c in group:
+                lines_map[(c.start_line, c.level)] = c
+
+            file_text_cache: Optional[list[str]] = None
+
+            def containers(start_line: int) -> tuple[Optional[Chunk], Optional[Chunk]]:
+                """(paragraph, block) chunks containing start_line."""
+                nonlocal file_text_cache
+                p = lines_map.get((start_line, "paragraph"))
+                b = lines_map.get((start_line, "block"))
+                if p is None or b is None:
+                    if file_text_cache is None:
+                        try:
+                            file_text_cache = (root_path / path).read_text(
+                                encoding="utf-8", errors="ignore").splitlines()
+                        except Exception:
+                            file_text_cache = []
+                    if file_text_cache:
+                        idx = start_line - 1
+                        if p is None:
+                            for s, e in self._split_paragraphs(file_text_cache):
+                                if s <= idx < e:
+                                    p = self._make_chunk(path, s, e,
+                                                         file_text_cache)
+                                    break
+                        if b is None:
+                            for s, e in self._split_blocks(file_text_cache):
+                                if s <= idx < e:
+                                    b = self._make_chunk(path, s, e,
+                                                         file_text_cache)
+                                    break
+                return p, b
+
+            def accept(c: Optional[Chunk]) -> bool:
+                if c is None:
+                    return False
+                if c.similarity == 0.0:
+                    # Freshly built container not in the scored pool yet:
+                    # embed it now so the drop check below is meaningful.
+                    v = self.embed([c.text])[0]
+                    c.similarity = float(v @ self._last_qvec)
+                # Bigger chunk must stay relevant on its own...
+                if (c.similarity < self.EXPAND_ABS_FLOOR
+                        or (c.end_line - c.start_line + 1) > self.EXPAND_MAX_LINES):
+                    return False
+                # ... and must not dilute the hit's similarity too much.
+                return c.similarity >= base.similarity - self.expand_drop
+
+            for c in sorted(group, key=lambda x: x.start_line):
+                best = c
+                base = c  # similarity reference for the drop check
+                if c.level == "line":
+                    p, b = containers(c.start_line)
+                    # Prefer the biggest container whose similarity does not
+                    # drop too much: block first, then paragraph, else line.
+                    if accept(b):
+                        best = b
+                    elif accept(p):
+                        best = p
+                elif c.level == "paragraph":
+                    _, b = containers(c.start_line)
+                    if accept(b):
+                        best = b
+
+                if best is not c:
+                    self._log(f"[expand] {path}:{c.start_line} "
+                              f"{c.level} -> {best.level} "
+                              f"({c.similarity:.3f} -> {best.similarity:.3f})")
+                out.append(best)
+
+        # Score freshly built container chunks we had no similarity for.
+        need_embed = [c for c in out if c.similarity == 0.0]
+        if need_embed:
+            embs = self.embed([c.text for c in need_embed])
+            for c, s in zip(need_embed, embs @ self._last_qvec):
+                c.similarity = float(s)
+
+        # Chunks fully contained in a kept one are redundant; but if the
+        # smaller chunk is clearly more relevant than its container, keep
+        # the tight version instead of the diluted big one.
+        out.sort(key=lambda c: (-c.similarity, c.start_line))
+        kept: list[Chunk] = []
+        for c in out:
+            container = next(
+                (k for k in kept if k.path == c.path
+                 and k.start_line <= c.start_line
+                 and c.end_line <= k.end_line), None)
+            if container is None:
+                kept.append(c)
+            elif c.similarity >= container.similarity + self.expand_drop:
+                kept.remove(container)
+                kept.append(c)
+        return kept
+
+    def _make_chunk(self, rel_path: str, start: int, end: int,
+                    lines: list[str]) -> Optional[Chunk]:
+        body = "\n".join(lines[start:end])
+        if len(body.strip()) < self.MIN_CHUNK_CHARS:
+            return None
+        return Chunk(rel_path, start + 1, end, body, 0.0, "container")
+
     # ---------- merging ----------
 
     def _merge_results(self, chunks: list[Chunk], root: Path,
@@ -379,6 +527,31 @@ class Fishtext:
 
         return out
 
+    # ---------- adaptive selection ----------
+
+    def _elbow_cut(self, sims: np.ndarray) -> int:
+        """
+        Number of top hits to keep when no --top / --threshold is given.
+        Everything is relative to the best hit, so it adapts to the model's
+        similarity scale and to how well the corpus matches the query:
+          - keep hits with sim >= ELBOW_RATIO * best
+          - but also stop early at a big gap (the "elbow") in the tail
+          - never fewer than ELBOW_MIN_KEEP, never more than ELBOW_MAX_KEEP
+        """
+        n = len(sims)
+        if n == 0:
+            return 0
+        best = float(sims[0])
+        ratio_floor = best * self.ELBOW_RATIO
+        keep = min(n, max(self.ELBOW_MIN_KEEP, 1))
+        for i in range(1, min(n, self.ELBOW_MAX_KEEP)):
+            if sims[i] < ratio_floor:
+                break
+            if i >= self.ELBOW_MIN_KEEP and sims[i - 1] - sims[i] > self.ELBOW_GAP:
+                break
+            keep = i + 1
+        return keep
+
     # ---------- public API ----------
 
     def search(self,
@@ -388,17 +561,25 @@ class Fishtext:
                threshold: Optional[float] = None,
                recursive: bool = False,
                merge: bool = True,
-               merge_gap: Optional[int] = None) -> list[Chunk]:
+               merge_gap: Optional[int] = None,
+               mode: str = "adaptive",
+               expand: bool = True) -> list[Chunk]:
         """
         Search for chunks matching query.
+
+        mode="adaptive" (default): neither ``top`` nor ``threshold`` are
+        required -- the cut-off point is derived from the score distribution
+        (relative to the best hit), and every hit is greedily expanded to its
+        enclosing paragraph / indentation block unless that would drop the
+        similarity too much.  ``top`` may still be passed as an optional cap.
+
+        mode="all": legacy behaviour -- absolute threshold (or plain top-N).
 
         Returns chunks grouped by file: files ordered by best similarity,
         chunks within file ordered by start_line. With merge=True (default),
         overlapping/nearby chunks within a file are combined into one range
         with intermediate lines filled from disk.
         """
-        if threshold is None:
-            threshold = self.threshold
         if merge_gap is None:
             merge_gap = self.merge_gap
 
@@ -410,6 +591,7 @@ class Fishtext:
         hint_embs = self.embed(hints)
         qvec = hint_embs.mean(axis=0)
         qvec = qvec / max(float(np.linalg.norm(qvec)), 1e-12)
+        self._last_qvec = qvec
 
         root_path = Path(root).resolve()
         all_chunks: list[Chunk] = []
@@ -434,10 +616,37 @@ class Fishtext:
                   for c, s in zip(all_chunks, sims)]
         scored.sort(key=lambda c: -c.similarity)
 
-        if top is not None:
+        if mode == "adaptive":
+            # Score the whole pool once, pick the relevant part adaptively,
+            # then grow each hit to its paragraph / block where possible.
+            pool = [c for c in scored if c.similarity >= self.RELEVANCE_FLOOR]
+            candidate_pool = pool[:max(self.ELBOW_MAX_KEEP * 4, 200)]
+            selected = (self._expand_hits(candidate_pool, root_path)
+                        if expand else list(candidate_pool))
+            selected.sort(key=lambda c: -c.similarity)
+            keep = self._elbow_cut(np.array([c.similarity for c in selected]))
+            if top is not None:
+                keep = min(keep, top)
+            selected = selected[:keep]
+            self._log(f"[select] adaptive keep={keep} "
+                      f"(best={selected[0].similarity:.3f} "
+                      f"last={selected[-1].similarity:.3f})"
+                      if selected else "[select] adaptive keep=0")
+        elif top is not None:
             selected = scored[:top]
         else:
+            if threshold is None:
+                threshold = self.threshold
             selected = [c for c in scored if c.similarity >= threshold]
+            if not selected:
+                # Nothing crossed the absolute bar: fall back to the adaptive
+                # elbow so the user still gets the most relevant material.
+                self._log(f"[select] nothing above threshold "
+                          f"{threshold}, falling back to adaptive elbow")
+                selected = self._expand_hits(scored, root_path)
+                selected.sort(key=lambda c: -c.similarity)
+                selected = selected[:self._elbow_cut(
+                    np.array([c.similarity for c in selected]))]
 
         if merge and selected:
             selected = self._merge_results(selected, root_path, merge_gap)
@@ -474,11 +683,23 @@ def main():
     ap.add_argument("--help", action="help", help="Show this help and exit")
     ap.add_argument("query", help="Search query")
     ap.add_argument("--input", default=".", help="Root directory (default: .)")
-    ap.add_argument("-t", "--top", type=int, default=3,
-                    help="Top-N by similarity (threshold ignored)")
+    ap.add_argument("-t", "--top", type=int, default=None,
+                    help="Optional cap on the number of chunks "
+                         "(adaptive mode picks the count by itself; "
+                         "-t in --mode all means plain top-N)")
     ap.add_argument("-s", "--threshold", type=float,
                     default=Fishtext.DEFAULT_THRESHOLD,
-                    help=f"Similarity threshold (default: {Fishtext.DEFAULT_THRESHOLD})")
+                    help=f"Absolute similarity threshold, only used with "
+                         f"--mode all (default: {Fishtext.DEFAULT_THRESHOLD})")
+    ap.add_argument("--mode", choices=("adaptive", "all"), default="adaptive",
+                    help="adaptive (default): no top/threshold tuning needed - "
+                         "cut-off is relative to the best hit and hits are "
+                         "expanded to full paragraphs/blocks; "
+                         "all: legacy absolute-threshold behaviour")
+    ap.add_argument("--expand-drop", type=float, default=Fishtext.EXPAND_DROP,
+                    help=f"Max similarity drop tolerated when expanding a hit "
+                         f"to its paragraph/block (default: {Fishtext.EXPAND_DROP}; "
+                         f"0 disables expansion)")
     ap.add_argument("--model", default=Fishtext.DEFAULT_MODEL,
                     help=f"model2vec model id (default: {Fishtext.DEFAULT_MODEL})")
     ap.add_argument("--llm-url", default=os.getenv("LOCAL_LLM_URL", ""),
@@ -509,6 +730,7 @@ def main():
         include_hidden=args.hidden,
         verbose=args.verbose,
         merge_gap=args.merge_gap,
+        expand_drop=args.expand_drop,
     )
 
     results = e.search(
@@ -517,6 +739,8 @@ def main():
         top=args.top,
         threshold=args.threshold,
         recursive=args.recursive,
+        mode=args.mode,
+        expand=args.expand_drop > 0,
     )
 
     last_path = None

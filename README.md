@@ -7,6 +7,8 @@ Search conversations, call transcripts, notes, logs, documents, and other text c
 ## Features
 
 - **Semantic text search** — find relevant passages even when they use different words.
+- **Adaptive result selection** — just pass a query; the tool decides how many chunks to return and how big they should be, no `--top` / `--threshold` tuning required.
+- **Automatic context expansion** — a hit like a single line or a function name is greedily grown into its full paragraph or indentation block, unless expanding would drop similarity too much.
 - **Local file search** — search through files on your own machine.
 - **Model2Vec embeddings** — lightweight semantic text representations.
 - **Cosine similarity** — measure semantic similarity between queries and text fragments.
@@ -65,6 +67,28 @@ FILE Call@Angela_20251122.mp3.txt:
 5: Could you please write down what I should buy? I’ll stop by and pick it up.
 ```
 
+## Adaptive Mode (Default)
+
+By default you just pass a query and FishText returns the relevant chunks — no parameters to tune:
+
+```bash
+fishtext "what to buy at the store"
+```
+
+How it decides on its own:
+
+- **How many chunks** — instead of a fixed `--top N` or a hand-picked `--threshold`, the cut-off is derived from the score distribution relative to the best hit (hits are kept while they stay close to the top score, and the selection stops early at a large gap in the tail). If nothing in the corpus is remotely relevant, you get nothing rather than noise.
+- **How big each chunk is** — every hit is greedily expanded to its enclosing paragraph or indentation block (line → paragraph → block). The expansion is checked against similarity: if growing the chunk makes it noticeably less focused on the query (drop beyond `--expand-drop`), the tool keeps the tighter chunk. This way you get full functions/indented blocks or whole paragraphs instead of a bare function name or a single sentence.
+
+Optional knobs (all have sensible defaults):
+
+| Flag | Meaning |
+|---|---|
+| `-t / --top N` | Optional cap on the number of returned chunks; adaptive mode still picks fewer if relevance drops off. |
+| `--expand-drop X` | Max similarity drop tolerated when expanding a hit to a bigger chunk (default 0.05; `0` disables expansion). |
+| `--mode all` | Legacy behaviour with an absolute `-s / --threshold`. |
+| `--merge-gap N` | Line gap within which nearby hits in one file are merged into a single range. |
+
 ## Searching Without an LLM
 
 FishText does not require an LLM to perform semantic search.
@@ -119,19 +143,24 @@ engine = Fishtext(
     model="your-model",
     llm_url="http://127.0.0.1:9931",
     llm_model="your-llm-model",
-    threshold=0.5,
+    threshold=0.5,           # only used with mode="all"
     max_file_size_mib=100,
     include_hidden=False,
     verbose=False,
     merge_gap=2,
+    expand_drop=0.05,        # similarity drop tolerated when expanding chunks
 )
 
+# Adaptive mode by default: no top/threshold needed.
 results = engine.search(
     query="shopping, buying things, what to get at the store",
     root="./call_transcripts",
-    top=10, # or threshold=0.5,
     recursive=False,
 )
+
+# Optional overrides:
+# results = engine.search(query, root=".", top=10)          # cap the count
+# results = engine.search(query, root=".", mode="all", threshold=0.5)  # legacy
 
 last_path = None
 
@@ -155,7 +184,7 @@ You can use these results in your own Python applications, scripts, document pro
 1. Text files are read and divided into searchable segments.
 2. Text segments are converted into semantic embeddings.
 3. The query is compared with the indexed text using cosine similarity.
-4. Relevant fragments are selected according to similarity thresholds.
+4. In adaptive mode, relevant fragments are selected automatically: the cut-off point is found relative to the best hit (no threshold tuning), and each hit is expanded to its full paragraph or indentation block as long as similarity does not drop too much.
 5. Nearby matching fragments can be merged to preserve context.
 6. Results are returned with source file paths and line numbers.
 
