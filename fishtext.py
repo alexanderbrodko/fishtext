@@ -71,7 +71,7 @@ def _chunk(
 class Fishtext:
     """Semantic search over text files using model2vec static embeddings."""
 
-    DEFAULT_MODEL = "minishlab/blink-code-16M"
+    DEFAULT_MODEL = "minishlab/blink-multilingual-64M"
     DEFAULT_LLM_MODEL = "default"
 
     # Internal selection and expansion policy. These are not CLI knobs:
@@ -961,7 +961,7 @@ def main() -> None:
     parser.add_argument(
         "--model",
         default=Fishtext.DEFAULT_MODEL,
-        help=f"model2vec model ID (default: {Fishtext.DEFAULT_MODEL})",
+        help=f"model2vec model ID (blink-8M, blink-multilingual-64M, blink-code-16M, shimmer, shimmer-multilingual) (default: {Fishtext.DEFAULT_MODEL})",
     )
     parser.add_argument(
         "--llm-url",

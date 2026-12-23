@@ -107,8 +107,6 @@ The console shows a compact view of each expanded result: the file path and expa
 
 ## Automatic Result Selection and Context Expansion
 
-FishText uses one automatic search mode. There is no `--top`, `--threshold`, legacy `--mode all`, or manual expansion switch.
-
 The search pipeline works as follows:
 
 1. Read eligible text files and split them into searchable lines, paragraphs, and indentation-based blocks.
@@ -171,10 +169,9 @@ The default LLM model name is `default`. Set another model name when required by
 fishtext "semantic search and cosine similarity" \
   --llm-url http://127.0.0.1:9931 \
   --llm-model your-model-name \
-  --llm-temperature 0.7
 ```
 
-The temperature controls variation in generated query hints. Lower values tend to produce more consistent hints; higher values produce more varied paraphrases and search angles. The accepted range is `0` to `2`. If the LLM is unavailable or not configured, FishText falls back to the original query and continues searching.
+If the LLM is unavailable or not configured, FishText falls back to the original query and continues searching.
 
 ## Python Library
 
@@ -188,7 +185,6 @@ searcher = Fishtext(
     model="minishlab/blink-code-16M",
     llm_url="http://127.0.0.1:9931",  # optional
     llm_model="default",
-    llm_temperature=0.7,
     max_file_size_mib=1.0,
     include_hidden=False,
     verbose=False,
@@ -270,11 +266,18 @@ The CLI intentionally keeps the number of tuning options small. Selection and co
 | `--model MODEL` | Model2Vec model ID. Default: `minishlab/blink-code-16M`. |
 | `--llm-url URL` | OpenAI-compatible base URL for optional query expansion. |
 | `--llm-model NAME` | LLM model name. Default: `default`. |
-| `--llm-temperature VALUE` | Query-expansion temperature from `0` to `2`. Default: `0.7`. |
 | `--max-file-size-mib SIZE` | Skip files larger than this size in MiB. Default: `1.0`. |
 | `-v`, `--verbose` | Print generated query hints and search diagnostics to stderr. |
 
-There are deliberately no `--top`, `--threshold`, `--mode`, `--merge-gap`, or `--no-expand` options. FishText automatically selects relevant matches, expands their context, and groups identical expanded results.
+### Available models (from model2vec)
+
+| Model                                                                 | Language     | Base model                                                       | Params  | Task             |
+|-----------------------------------------------------------------------|--------------|------------------------------------------------------------------|---------|------------------|
+| [blink-8M](https://huggingface.co/minishlab/blink-8M)                 | English      | [bge-base-en-v1.5](https://huggingface.co/BAAI/bge-base-en-v1.5) | 7.7M    | General          |
+| [blink-multilingual-64M](https://huggingface.co/minishlab/blink-multilingual-64M) | Multilingual | [bge-m3](https://huggingface.co/BAAI/bge-m3)        | 64M     | General          |
+| [blink-code-16M](https://huggingface.co/minishlab/blink-code-16M)     | Code         | [CodeRankEmbed](https://huggingface.co/nomic-ai/CodeRankEmbed)   | 16M     | Code             |
+| [shimmer](https://huggingface.co/minishlab/shimmer)                     | English      | [blink-8M](https://huggingface.co/minishlab/blink-8M)            | 76k     | Sparse retrieval |
+| [shimmer-multilingual](https://huggingface.co/minishlab/shimmer-multilingual) | Multilingual | [blink-multilingual-64M](https://huggingface.co/minishlab/blink-multilingual-64M) | 3.0M    | Sparse retrieval |
 
 ### File Selection Notes
 
