@@ -2,6 +2,9 @@
 
 `pip install fishtext`
 
+<img width="866" height="585" alt="image" src="https://github.com/user-attachments/assets/a144a3de-a7c2-49e5-b514-cc42d8c6dff2" />
+
+
 **FishText** is a local semantic search tool for text files, documents, source code, and large mixed text collections. It finds information by meaning rather than relying on exact keyword matches. Use it for semantic text search, meaning-based search, natural-language search, vector embedding search, semantic similarity search, and text retrieval across folders and repositories.
 
 Search conversations, call transcripts, notes, logs, documentation, source code, datasets, and other unstructured text. A query can find relevant material even when the source uses different words, different phrasing, different function names, or a different programming language.
