@@ -181,10 +181,18 @@ FishText can be used directly from Python. The API returns a list of dictionarie
 from pathlib import Path
 from fishtext import Fishtext
 
+MY_QUERY_EXPAND_PROMPTS = [
+    'Rephrase this.',
+    'Write the meaning.',
+    'Write a few samples of this.',
+    'What should we search? Write some keywords.',
+]
+
 searcher = Fishtext(
     model="minishlab/blink-code-16M",
     llm_url="http://127.0.0.1:9931",  # optional
     llm_model="default",
+    query_expand_prompts=MY_QUERY_EXPAND_PROMPTS,
     max_file_size_mib=1.0,
     include_hidden=False,
     verbose=False,

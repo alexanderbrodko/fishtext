@@ -1,41 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""fishtext.py - semantic search with expanded, deduplicated contexts.
-
-The search pipeline is deliberately automatic:
-  1. Expand the user's query with optional LLM hints.
-  2. Embed the query hints and all searchable chunks.
-  3. Select promising original hits using the similarity elbow.
-  4. Expand each hit through containing paragraphs and indentation blocks.
-  5. Group identical expanded ranges into one result with exact hits in
-     ``matches``.
-
-Library result shape:
-  {
-      "path": str,
-      "start_line": int,       # expanded context range, inclusive
-      "end_line": int,         # expanded context range, inclusive
-      "text": str,             # full expanded text (compatibility alias)
-      "expanded": str,         # full expanded text
-      "similarity": float,     # best similarity among exact hits
-      "expanded_similarity": float,
-      "level": str,            # line / paragraph / block
-      "match_count": int,
-      "matches": [             # exact original search hits
-          {
-              "start_line": int,
-              "end_line": int,
-              "text": str,
-              "similarity": float,
-              "level": str,
-          },
-          ...
-      ],
-  }
-
-The CLI displays a compact view of each expanded result. The library always
-retains the complete expanded text and every exact match.
-"""
+"""fishtext.py - semantic search with expanded, deduplicated contexts."""
 
 from __future__ import annotations
 
@@ -57,7 +22,6 @@ def _chunk(
     similarity: float = 0.0,
     level: str = "",
 ) -> dict:
-    """Create a chunk or search-hit dictionary with inclusive line numbers."""
     return {
         "path": path,
         "start_line": start_line,
@@ -74,8 +38,6 @@ class Fishtext:
     DEFAULT_MODEL = "minishlab/blink-multilingual-64M"
     DEFAULT_LLM_MODEL = "default"
 
-    # Internal selection and expansion policy. These are not CLI knobs:
-    # callers receive one automatic result format.
     EXPAND_RATE_PERCENTILE = 95.0
     EXPAND_MAX_LINES = 1300
 
@@ -83,12 +45,11 @@ class Fishtext:
     ELBOW_GAP = 0.08
     ELBOW_MIN_KEEP = 1
     ELBOW_MAX_KEEP = 50
-    RELEVANCE_FLOOR = 0.25
+    RELEVANCE_FLOOR = 0.125
 
     MIN_CHUNK_CHARS = 20
     MAX_FILE_SIZE_MIB = 1.0
 
-    # Console-only display limits. Library results are never shortened.
     OUTPUT_HEAD_LINES = 5
     OUTPUT_TAIL_LINES = 5
     OUTPUT_MATCH_MAX_LINES = 14
@@ -100,16 +61,19 @@ class Fishtext:
     LLM_TIMEOUT = 30.0
 
     SEARCH_PROMPTS = [
-        "What exactly does the user want to find? Return ONLY one concise search query in the original language.",
-        "Rewrite the request as a short search query using alternative terminology and synonyms. Return ONLY one line in English.",
-        "Identify the specific operations, methods, or mechanisms relevant to the request. Return ONLY one compact search query in the original language.",
-        "What underlying subject or technical concept does this request relate to? Return ONLY a short English search query.",
-        "Describe the essential properties of the ideal search result. Return ONLY one short paragraph in the original language, maximum 25 words.",
-        "Give a minimal example of the expected result or its content. Return ONLY the example, maximum 40 words. Do not introduce or explain it.",
-        "What kind of existing material could satisfy this request? Return ONLY a short search query in the original language.",
-        "Describe what a matching passage would actually do, contain, or demonstrate. Return ONLY one English search query, maximum 15 words.",
-        "Imagine the requested task has already been implemented or described. Give a minimal representative excerpt of the result. Return ONLY that excerpt, maximum 40 words.",
-        "Identify alternative names, related concepts, and less obvious terminology that could lead to the desired result. Return ONLY one English search query, maximum 15 words.",
+        "What exactly does the user want to find? Write ONLY a short relative query in the original language.",
+
+        "Rewrite the request using alternative terminology and synonyms. Output ONLY a short English query.",
+
+        "Identify the specific operations, methods, or mechanisms involved. Write ONLY a few words in the original language.",
+
+        "What underlying subject or technical concept does this request relate to? Output ONLY keywords to find.",
+
+        "Describe the essential properties of the desired result. Write ONLY one short sentence in the original language.",
+
+        "Output ONLY SHORT ONE LINE example of what could satisfy this request.",
+
+        "What can satisfy this request? Write ONLY a SHORT ONE LINE sample.",
     ]
 
     def __init__(
@@ -120,6 +84,7 @@ class Fishtext:
         max_file_size_mib: float = MAX_FILE_SIZE_MIB,
         include_hidden: bool = False,
         verbose: bool = False,
+        query_expand_prompts: list[str] | None = None
     ):
         if max_file_size_mib <= 0:
             raise ValueError("max_file_size_mib must be greater than zero")
@@ -132,6 +97,9 @@ class Fishtext:
         self.verbose = verbose
         self._embedder = None
         self._last_qvec = None
+        self._search_prompts = (
+            query_expand_prompts if query_expand_prompts is not None else self.SEARCH_PROMPTS
+        )
 
     # ---------- logging ----------
 
@@ -188,12 +156,6 @@ class Fishtext:
             timeout=self.LLM_TIMEOUT,
         )
 
-        # Check availability before spending time generating hints.
-        client.chat.completions.create(
-            model=self.llm_model,
-            messages=[{"role": "user", "content": "ping"}],
-            max_tokens=1,
-        )
         return client
 
     def _expand_query(self, task: str) -> list[str]:
@@ -212,8 +174,8 @@ class Fishtext:
         attempts = 0
         prompt_index = 0
 
-        while len(hints) < self.TARGET_HINTS and attempts < self.MAX_ATTEMPTS:
-            prompt = self.SEARCH_PROMPTS[prompt_index % len(self.SEARCH_PROMPTS)]
+        while len(hints) < len(self._search_prompts) and attempts < self.MAX_ATTEMPTS:
+            prompt = self._search_prompts[prompt_index % len(self._search_prompts)]
             prompt_index += 1
             attempts += 1
 
@@ -226,11 +188,11 @@ class Fishtext:
                             "content": f"Prompt: `{task}`\n\n{prompt}\n",
                         }
                     ],
-                    max_tokens=128,
+                    max_tokens=64,
                     temperature=0.7,
                 )
                 answer = (response.choices[0].message.content or "").strip()
-                self._log(f"+ {answer}")
+                self._log(f"{prompt} -> {answer}")
             except Exception as exc:
                 self._log(f"[expand] LLM error: {exc}")
                 continue
@@ -249,6 +211,7 @@ class Fishtext:
 
             seen.add(key)
             hints.append(answer)
+            self._log(f"+")
 
         return hints
 
@@ -499,7 +462,6 @@ class Fishtext:
                 start = original["start_line"] - 1
                 end = original["end_line"]
 
-                # A line hit can first grow to its containing paragraph.
                 if original["level"] == "line":
                     found = containing(paragraphs, start, end)
                     if found:
@@ -509,7 +471,6 @@ class Fishtext:
                             candidates.append(candidate)
                             start, end = paragraph_range
 
-                # Then test every containing indentation block.
                 for block_range in containing(blocks, start, end):
                     if block_range == (start, end):
                         continue
@@ -533,10 +494,6 @@ class Fishtext:
                         seen_ranges.add(key)
                         unique.append(candidate)
 
-                # Estimate the shared rate threshold from adjacent nested
-                # candidates. The final decision below is recalculated from
-                # the last accepted context, so a rejected small candidate
-                # cannot block a larger containing block.
                 chain = []
                 previous = original
 
@@ -576,15 +533,12 @@ class Fishtext:
             f"(percentile={self.EXPAND_RATE_PERCENTILE}, samples={len(all_rates)})"
         )
 
-        # Group by the final expanded range. Several exact hits can therefore
-        # point to the same full class/function/paragraph without duplicating it.
         grouped = {}
 
         for original, candidates in chains:
             current = original
 
             for candidate in candidates:
-                # Only candidates containing the last ACCEPTED context qualify.
                 if not (
                     candidate["start_line"] <= current["start_line"]
                     and candidate["end_line"] >= current["end_line"]
@@ -680,7 +634,6 @@ class Fishtext:
             )
             result["match_count"] = len(result["matches"])
 
-        # Best exact hit first; then stable path/position ordering.
         results.sort(
             key=lambda result: (
                 -result["similarity"],
@@ -690,6 +643,109 @@ class Fishtext:
             )
         )
         return results
+
+    # ---------- whole-file consolidation ----------
+
+    def _consolidate_files(
+        self,
+        results: list[dict],
+        root_path: Path,
+    ) -> list[dict]:
+        """
+        Merge multiple results from the same file into one full-file result.
+
+        File extensions are deliberately ignored. Exact original hits remain
+        available in the combined result's matches list.
+        """
+        by_path = defaultdict(list)
+        for result in results:
+            by_path[result["path"]].append(result)
+
+        consolidated = []
+
+        for relative_path, group in by_path.items():
+            # A single result does not need consolidation.
+            if len(group) == 1:
+                consolidated.append(group[0])
+                continue
+
+            try:
+                full_text = (root_path / relative_path).read_text(
+                    encoding="utf-8",
+                    errors="ignore",
+                )
+            except OSError:
+                consolidated.extend(group)
+                continue
+
+            lines = full_text.splitlines()
+            if not lines:
+                consolidated.extend(group)
+                continue
+
+            matches = []
+            seen_matches = set()
+
+            for result in group:
+                for match in result.get("matches", []):
+                    key = (
+                        match["start_line"],
+                        match["end_line"],
+                        match["text"],
+                        match["level"],
+                    )
+                    if key not in seen_matches:
+                        seen_matches.add(key)
+                        matches.append(match)
+
+            matches.sort(
+                key=lambda match: (
+                    match["start_line"],
+                    match["end_line"],
+                    -match["similarity"],
+                )
+            )
+
+            best_similarity = max(
+                result["similarity"] for result in group
+            )
+
+            try:
+                full_vector = self.embed([full_text])[0]
+                expanded_similarity = float(full_vector @ self._last_qvec)
+            except Exception as exc:
+                self._log(f"[consolidate] embedding failed for {relative_path}: {exc}")
+                expanded_similarity = max(
+                    result["expanded_similarity"] for result in group
+                )
+
+            consolidated.append({
+                "path": relative_path,
+                "start_line": 1,
+                "end_line": len(lines),
+                "text": full_text,
+                "expanded": full_text,
+                "similarity": best_similarity,
+                "expanded_similarity": expanded_similarity,
+                "level": "file",
+                "matches": matches,
+                "match_count": len(matches),
+            })
+
+            self._log(
+                f"[consolidate] {relative_path}: "
+                f"{len(group)} results -> full file "
+                f"({len(lines)} lines, {len(matches)} matches)"
+            )
+
+        consolidated.sort(
+            key=lambda result: (
+                -result["similarity"],
+                result["path"],
+                result["start_line"],
+            )
+        )
+        return consolidated
 
     # ---------- adaptive hit selection ----------
 
@@ -725,7 +781,7 @@ class Fishtext:
         root: str = ".",
         recursive: bool = False,
     ) -> list[dict]:
-        """Return unique expanded contexts, each with its exact ``matches``."""
+        """Return expanded contexts, consolidated by file when appropriate."""
         hints = self._expand_query(query)
         if not hints:
             return []
@@ -807,7 +863,8 @@ class Fishtext:
             )
             return []
 
-        return self._expand_hits(selected, root_path)
+        results = self._expand_hits(selected, root_path)
+        return self._consolidate_files(results, root_path)
 
 
 # ---------- compact CLI rendering ----------
@@ -864,7 +921,7 @@ def _located_match_groups(item: dict) -> list[dict]:
 
 
 def _print_expanded_result(item: dict) -> None:
-    """Print only the file/range and a compact excerpt around exact hits."""
+    """Print an expanded result inside a Unicode document frame."""
     expanded = item.get("expanded") or item.get("text", "")
     lines = expanded.splitlines()
     if not lines:
@@ -872,57 +929,60 @@ def _print_expanded_result(item: dict) -> None:
 
     groups = _located_match_groups(item)
 
-    block_label = _line_label(item["start_line"], item["end_line"])
-    print(f"{item['path']}:{block_label}")
+    label = f" {item['path']} L{item['start_line']}-{item['end_line']} "
+    width = max(60, len(label) + 4)
+
+    print()
+    print("┌─" + label + "─" * (width - len(label) - 3))
+
+    def emit(line: str = "") -> None:
+        print("│ " + line)
 
     if not groups:
-        _print_trimmed_lines(
-            lines,
-            Fishtext.OUTPUT_HEAD_LINES,
-            Fishtext.OUTPUT_TAIL_LINES,
-        )
-        return
+        for line in lines:
+            emit(line)
+    else:
+        cursor = 0
 
-    # Show a short prefix, stopping immediately before the first exact hit.
-    cursor = 0
-    head_end = min(Fishtext.OUTPUT_HEAD_LINES, groups[0]["start"])
-    if head_end:
-        print("\n".join(lines[:head_end]))
+        head_end = min(Fishtext.OUTPUT_HEAD_LINES, groups[0]["start"])
+        for line in lines[:head_end]:
+            emit(line)
         cursor = head_end
 
-    for group in groups:
-        if group["start"] > cursor:
-            print("...")
+        for group in groups:
+            if group["start"] > cursor:
+                emit("...")
 
-        labels = ", ".join(
-            _line_label(match["start_line"], match["end_line"])
-            for match in group["matches"]
+            matched_lines = lines[group["start"]:group["end"]]
+            matched_text = "\n".join(matched_lines)
+
+            if (
+                len(matched_lines) > Fishtext.OUTPUT_MATCH_MAX_LINES
+                or len(matched_text) > Fishtext.OUTPUT_MATCH_MAX_CHARS
+            ):
+                for line in matched_lines[:Fishtext.OUTPUT_HEAD_LINES]:
+                    emit(line)
+                emit("...")
+                for line in matched_lines[-Fishtext.OUTPUT_TAIL_LINES:]:
+                    emit(line)
+            else:
+                for line in matched_lines:
+                    emit(line)
+
+            cursor = max(cursor, group["end"])
+
+        tail_start = max(
+            cursor,
+            len(lines) - Fishtext.OUTPUT_TAIL_LINES,
         )
-        #print(f"[{labels}]")
 
-        matched_lines = lines[group["start"]:group["end"]]
-        matched_text = "\n".join(matched_lines)
-        if (
-            len(matched_lines) > Fishtext.OUTPUT_MATCH_MAX_LINES
-            or len(matched_text) > Fishtext.OUTPUT_MATCH_MAX_CHARS
-        ):
-            _print_trimmed_lines(
-                matched_lines,
-                Fishtext.OUTPUT_HEAD_LINES,
-                Fishtext.OUTPUT_TAIL_LINES,
-            )
-        else:
-            print(matched_text)
+        if tail_start > cursor:
+            emit("...")
 
-        cursor = max(cursor, group["end"])
+        for line in lines[tail_start:]:
+            emit(line)
 
-    # Show a short suffix after the final hit. If content was skipped between
-    # the last hit and suffix, make that omission explicit with an ellipsis.
-    tail_start = max(cursor, len(lines) - Fishtext.OUTPUT_TAIL_LINES)
-    if tail_start > cursor:
-        print("...")
-    if tail_start < len(lines):
-        print("\n".join(lines[tail_start:]))
+    print("└" + "─" * (width - 1))
 
 
 def _print_results(results: list[dict]) -> None:
@@ -961,7 +1021,12 @@ def main() -> None:
     parser.add_argument(
         "--model",
         default=Fishtext.DEFAULT_MODEL,
-        help=f"model2vec model ID (blink-8M, blink-multilingual-64M, blink-code-16M, shimmer, shimmer-multilingual) (default: {Fishtext.DEFAULT_MODEL})",
+        help=(
+            "model2vec model ID "
+            "(blink-8M, blink-multilingual-64M, blink-code-16M, "
+            "shimmer, shimmer-multilingual) "
+            f"(default: {Fishtext.DEFAULT_MODEL})"
+        ),
     )
     parser.add_argument(
         "--llm-url",
